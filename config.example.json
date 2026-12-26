@@ -1,0 +1,27 @@
+{
+  "dataset_path": "data/dataset.json",
+  "output_dir": "outputs",
+  "modes": ["All-Small", "All-Large", "Hybrid"],
+  "seed": 42,
+  "max_steps": 30,
+  "max_attempts_per_step": 3,
+  "uncertainty_threshold": 0.5,
+  "memory_context_budget": 3000,
+  "currency": "CNY",
+  "small_model": {
+    "provider": "",
+    "model_id": "",
+    "endpoint": null,
+    "api_key_env": null,
+    "input_price_per_million": null,
+    "output_price_per_million": null
+  },
+  "large_model": {
+    "provider": "",
+    "model_id": "",
+    "endpoint": null,
+    "api_key_env": null,
+    "input_price_per_million": null,
+    "output_price_per_million": null
+  }
+}
