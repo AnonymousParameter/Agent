@@ -149,7 +149,12 @@ class Usage(TypedDict):
     currency: str
 
 
-class ModelCall(TypedDict):
+class CallExtras(TypedDict, total=False):
+    seed: int
+    usage_warning: str
+
+
+class ModelCall(CallExtras):
     """单次真实物理模型调用记录，失败及仲裁也必须记录。"""
     call_id: str
     context: CallContext

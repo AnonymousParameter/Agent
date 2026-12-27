@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 from pathlib import Path
 from uuid import uuid4
 from contracts import Config, CaseMetrics, ExperimentMetrics, Mode, PublicTask, RunResult, RunStatus
@@ -19,7 +20,7 @@ from evaluation import (
 
 
 def run_case(task: PublicTask, mode: Mode, config: Config, run_id: str) -> RunResult:
-    """在指定模式下执行单个长周期任务的流程骨架。
+    """在指定模式下执行单个长周期任务。
 
     参数:
         task (PublicTask): 公开任务；严禁包含标准答案。
@@ -77,7 +78,7 @@ def run_case(task: PublicTask, mode: Mode, config: Config, run_id: str) -> RunRe
 
 
 def main(config_path: Path) -> None:
-    """三模式实验统一入口，仅给出主函数控制流程。
+    """统一运行不同模式、评测并导出结果。
 
     参数:
         config_path (Path): 用户提供的已配置 JSON 文件。
@@ -117,11 +118,16 @@ def main(config_path: Path) -> None:
             run_id = f"{experiment_id}:{mode}:{task['case_id']}"
             result = run_case(task, mode, config, run_id)
             results.append(result)
-            case_metrics.append(evaluate_case(case, result))  # 离线规则评测
+            case_metrics.append(evaluate_case(case, result))
+            partial = output_dir / experiment_id / (mode + ".partial.jsonl")
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            with partial.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(result, ensure_ascii=False, allow_nan=False) + "\n")
 
         metrics = aggregate_metrics(mode, results, case_metrics, config)
         save_mode_results(output_dir, experiment_id, mode, dataset, config,
                           results, case_metrics, metrics)
+        (output_dir / experiment_id / (mode + ".partial.jsonl")).unlink(missing_ok=True)
         comparison.append(metrics)
 
     save_comparison(output_dir, experiment_id, comparison)
@@ -129,6 +135,6 @@ def main(config_path: Path) -> None:
 if __name__ == "__main__":
     from argparse import ArgumentParser
 
-    parser = ArgumentParser(description="大小模型混合多智能体框架（当前仅接口骨架）")
-    parser.add_argument("--config", type=Path, default=Path("config.example.json"))
+    parser = ArgumentParser(description="校园预约多智能体对比实验")
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.example.json"))
     main(parser.parse_args().config)

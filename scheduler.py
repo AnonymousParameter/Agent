@@ -7,17 +7,17 @@ from __future__ import annotations
 
 from contracts import (
     CallContext, Config, Mode, Plan, Proposal, PublicTask, Review, Role, RouteDecision,
-    Session, Snapshot, StepOutcome, Tier, TraceLog, ValidationReport,
+    Session, Snapshot, StepOutcome, Tier, TraceLog, ValidationReport, JSONObject, RunStatus
 )
 from agents import run_planner, run_executor, run_reviewer, run_arbitrator
 from tasks import preview_transition
-from memory import compress_memory, check_memory, commit_step, rollback
+from memory import (compress_memory, check_memory, commit_step, rollback, pollution, recovery_ok)
 from evaluation import record_event
-
+from models import ModelAccountingError
+from guards import json_object
 
 def select_model(mode: Mode, role: Role, arbitration: bool) -> Tier:
     """统一三种模式的角色模型选择。
-
     参数:
         mode (Mode): All-Small、All-Large、Hybrid 三者之一。
         role (Role): planner/executor/reviewer/arbitrator。
@@ -28,20 +28,24 @@ def select_model(mode: Mode, role: Role, arbitration: bool) -> Tier:
         1. All-Small 普通角色固定 small；All-Large 普通角色固定 large。
         2. Hybrid 普通角色默认 small；仅明确仲裁使用 large。
         3. 禁止基准模式发起专门跨档位仲裁；失败通过同档位有限重试或终止处理。
-    前置条件:
-        mode、role 合法；arbitration 与 role 匹配；只允许 Hybrid 的仲裁调用。
-    后置条件:
-        固定基准档位不被其他模块绕过；返回单次调用档位。
-    异常与处理:
-        ValueError: 模式/角色/仲裁组合不合法；拒绝调用，禁止静默降级或升级。
-    状态副作用:
-        无状态修改。
-    上游调用:
-        scheduler.run_step
-    下游依赖:
-        contracts.Mode、Role、Tier
     """
-    raise NotImplementedError("待实现：select_model")
+    if mode not in ("All-Small", "All-Large", "Hybrid"):
+        raise ValueError(f"非法实验模式: {mode}")
+    if role not in ("planner", "executor", "reviewer", "arbitrator"):
+        raise ValueError(f"非法智能体角色: {role}")
+
+    # 仲裁标志必须与角色一致
+    if arbitration != (role == "arbitrator"):
+        raise ValueError("arbitration 与 role 不匹配")
+
+    # 仅 Hybrid 模式允许专门的仲裁调用
+    if arbitration:
+        if mode != "Hybrid":
+            raise ValueError(f"{mode} 模式不允许专门仲裁")
+        return "large"
+
+    # 普通角色的模型档位选择
+    return "large" if mode == "All-Large" else "small"
 
 
 def validate_step(task: PublicTask, snapshot: Snapshot, plan: Plan, proposal: Proposal, review: Review) -> ValidationReport:
@@ -73,8 +77,85 @@ def validate_step(task: PublicTask, snapshot: Snapshot, plan: Plan, proposal: Pr
     下游依赖:
         tasks.preview_transition、memory.check_memory、contracts.ValidationReport
     """
-    raise NotImplementedError("待实现：validate_step")
+    revision = snapshot["revision"]
 
+    if not (plan["base_revision"] == proposal["base_revision"] == review["base_revision"] == revision):
+        raise ValueError("规划、提案、审核与当前快照版本不一致")
+    if review["proposal_call_id"] != proposal["call_id"]:
+        raise ValueError("审核结果与当前提案不匹配")
+
+    # 2. 环境确定性硬校验
+    transition = preview_transition(task, snapshot["state"], proposal)
+
+    if transition["base_revision"] != revision:
+        raise ValueError("环境预演版本与当前快照不一致")
+
+    # 3. 共享记忆防污染检查
+    memory = check_memory(task, snapshot, proposal, transition, review)
+
+    if memory["base_revision"] != revision:
+        raise ValueError("记忆检查版本与当前快照不一致")
+
+    env_check = transition["check"]
+    mem_check = memory["check"]
+
+    # 4. 汇总冲突，去除重复项
+    conflicts = list(dict.fromkeys(env_check["conflicts"] + mem_check["conflicts"]))
+    if review["issues"]:
+        conflicts.append("review_disagreement")
+
+    # 5. 合并子检查结果
+    passed = (env_check["passed"] and mem_check["passed"] and review["passed"] and not env_check["violations"]
+        and not mem_check["violations"] and not conflicts and transition["candidate_state"] is not None)
+
+    # 6. 不确定性融合
+    uncertainties = [proposal["uncertainty"], review["uncertainty"]]
+
+    evidence_groups = [proposal["evidence_refs"], review["evidence_refs"]]
+
+    # 普通提案需要考虑规划阶段的不确定性。
+    # 仲裁提案已经经过独立重新判断，
+    # 不再让原规划的不确定性阻碍仲裁后的决策。
+    if proposal["source_role"] == "executor":
+        uncertainties.append(plan["uncertainty"])
+        evidence_groups.append(plan["evidence_refs"])
+
+    evidence = env_check["evidence_refs"]
+    if (any(value is None for value in uncertainties)
+            or any(not refs or refs != evidence for refs in evidence_groups)):
+        uncertainty = None
+    else:
+        uncertainty = max(value for value in uncertainties if value is not None)
+
+    # 7. 汇总可证实的历史污染回滚目标
+    targets = {
+        target for target in (env_check["rollback_target"], mem_check["rollback_target"]) 
+        if target is not None}
+
+    if any(target < 0 or target >= revision for target in targets):
+        raise ValueError("回滚目标不是合法的历史版本")
+
+    if len(targets) > 1:
+        raise ValueError("环境与记忆检查给出的回滚目标不一致")
+
+    rollback_target = next(iter(targets), None)
+
+    # 存在历史污染时，禁止正常通过
+    if rollback_target is not None:
+        passed = False
+
+    # 8. 构造统一验证报告
+    return {
+        "base_revision": revision,
+        "proposal_call_id": proposal["call_id"],
+        "passed": passed,
+        "uncertainty": uncertainty,
+        "transition": transition,
+        "memory": memory,
+        "review": review,
+        "conflicts": conflicts,
+        "rollback_target": rollback_target,
+    }
 
 def decide_route(mode: Mode, report: ValidationReport, session: Session, attempt: int, arbitration_used: bool, config: Config) -> RouteDecision:
     """根据共用校验结论、模型模式及尝试预算给出下一动作。
@@ -106,7 +187,54 @@ def decide_route(mode: Mode, report: ValidationReport, session: Session, attempt
     下游依赖:
         contracts.RouteDecision；未来不确定性与路由策略实现
     """
-    raise NotImplementedError("待实现：decide_route")
+    revision = session["current"]["revision"]
+    max_attempts = config["max_attempts_per_step"]
+    threshold = config["uncertainty_threshold"]
+    uncertainty = report["uncertainty"]
+    target = report["rollback_target"]
+
+    # 1. 检查报告版本、尝试编号及不确定性
+    if report["base_revision"] != revision:
+        raise ValueError("验证报告与当前快照版本不一致")
+    if not 1 <= attempt <= max_attempts:
+        raise ValueError("尝试编号超出合法范围")
+    if uncertainty is not None and not 0 <= uncertainty <= 1:
+        raise ValueError("不确定性超出合法范围")
+
+    if target is not None:
+        mem = report["memory"]["check"]
+        refs = mem["evidence_refs"]
+        if ("historical_pollution" not in mem["conflicts"]
+                or mem["passed"] or mem["rollback_target"] != target
+                or not recovery_ok(session, target, refs)):
+            return {"action": "stop", "reason": "无法核实历史污染或恢复目标", "rollback_target": None}
+        return {"action": "rollback", "reason": f"恢复版本 {target}，依据 {refs}",
+                "rollback_target": target}
+
+    if "historical_pollution" in report["conflicts"]:
+        return {"action": "stop", "reason": "历史污染缺少可信恢复版本", "rollback_target": None}
+
+    # 3. 校验通过且不确定性满足阈值
+    if report["passed"] and not report["conflicts"] and uncertainty is not None and uncertainty <= threshold:
+        return {"action": "commit", "reason": "统一校验通过且不确定性满足阈值", "rollback_target": None}
+
+    # 4. 确定未通过的原因
+    if not report["passed"] or report["conflicts"]:
+        reason = "统一校验未通过或存在冲突"
+    elif uncertainty is None:
+        reason = "不确定性未知或证据不足"
+    else:
+        reason = f"不确定性 {uncertainty:.3f} 超过阈值 {threshold:.3f}"
+
+    # 5. Hybrid 模式允许每次尝试进行一次大模型仲裁
+    if mode == "Hybrid" and not arbitration_used:
+        return {"action": "arbitrate", "reason": reason, "rollback_target": None}
+
+    # 6. 有限重试或终止
+    if attempt < max_attempts:
+        return {"action": "retry", "reason": reason, "rollback_target": None}
+
+    return {"action": "stop", "reason": f"{reason}，尝试预算耗尽", "rollback_target": None}
 
 
 def run_step(task: PublicTask, session: Session, mode: Mode, config: Config, step: int, trace: TraceLog) -> StepOutcome:
@@ -143,184 +271,203 @@ def run_step(task: PublicTask, session: Session, mode: Mode, config: Config, ste
     下游依赖:
         memory.compress_memory/commit_step/rollback、agents.*、select_model/validate_step/decide_route、evaluation.record_event
     """
-    # 获取当前已确认的状态与共享记忆快照
     snapshot = session["current"]
+    revision = snapshot["revision"]
     max_attempts = config["max_attempts_per_step"]
-    last_status = "attempt_limit"
+    last_status: RunStatus = "attempt_limit"
     last_reason = "达到最大尝试次数"
-
-    # ==================================================
-    # 1. 动态调度器：选择普通 Agent 使用的模型
-    # ==================================================
+    stage = ""
+    if (trace["case_id"] != task["case_id"] or trace["mode"] != mode
+            or not 1 <= step <= config["max_steps"] or snapshot["state"]["done"]):
+        raise ValueError("调度输入与当前任务不符")
 
     planner_tier = select_model(mode, "planner", False)
     executor_tier = select_model(mode, "executor", False)
     reviewer_tier = select_model(mode, "reviewer", False)
 
-    # 当前调度轮次允许有限次数重试
+    def log(event: str, details: object, new_snapshot: Snapshot | None = None) -> None:
+        nonlocal stage
+        previous_stage = stage
+        stage = "logging"
+        obj = json_object(details)
+        if event == "retry":
+            hints = {"planner": "逐项核对规划格式和当前事件引用",
+                     "executor": "核对业务决定、订单字段和四项完整记忆",
+                     "reviewer": "核对审核布尔值、问题列表和当前事件证据",
+                     "arbitrator": "重新依据原始事件独立判断，不沿用被拒候选"}
+            obj["hint"] = hints.get(previous_stage, "重新核对来源、时段冲突、记忆及证据")
+        record_event(trace, event, step, attempt,
+                     revision if new_snapshot is None else new_snapshot["revision"],
+                     obj, new_snapshot)
+        stage = previous_stage
+
+    def recover(target, reason):
+        nonlocal stage
+        stage = "rollback"
+        prior = next((e["snapshot"] for e in reversed(trace["events"])
+                      if e["event"] in ("init", "commit", "rollback")
+                      and e["revision"] == target), None)
+        if prior is None or len(session["history"]) < 2 or prior != session["history"][-2]:
+            raise ValueError("恢复目标与独立日志快照不符")
+        compress_memory(task, prior, config)
+        restored = rollback(session, target, reason)
+        new = restored["current"]
+        log("rollback", {"previous_revision": revision, "target_revision": target,
+                         "new_revision": new["revision"], "reason": reason,
+                         "reverted_steps": snapshot["state"]["completed_steps"]
+                                           - new["state"]["completed_steps"]}, new)
+        return {"session": restored, "status": "running", "reason": reason}
+
     for attempt in range(1, max_attempts + 1):
-
         arbitration_used = False
-
-        # 构造本次调用的上下文，用于日志追踪
-        context = {
+        context: CallContext = {
             "run_id": trace["run_id"],
             "case_id": task["case_id"],
             "mode": mode,
             "step": step,
             "attempt": attempt,
-            "base_revision": snapshot["revision"]
+            "base_revision": revision
         }
 
-        # ==================================================
-        # 2. 共享记忆读取与压缩
-        # ==================================================
+        try:
+            # 1. 读取共享记忆、规划与执行
+            stage = "compress_memory"
+            try:
+                memory_view = compress_memory(task, snapshot, config)
+            except ValueError:
+                issue = pollution(snapshot)
+                if issue is None:
+                    raise
+                stage = "routing"
+                log("memory_check", issue)
+                target = issue["rollback_target"]
+                if target is None or not recovery_ok(session, target, issue["evidence_refs"]):
+                    log("stop", {"reason": "没有可信的历史恢复点"})
+                    return {"session": session, "status": "validation_failed", "reason": "没有可信的历史恢复点"}
+                reason = f"恢复版本 {target}，依据 {issue['evidence_refs']}"
+                log("route", {"action": "rollback", "rollback_target": target, "reason": reason})
+                return recover(target, reason)
+            if not session["history"] or snapshot != session["history"][-1]:
+                raise ValueError("当前版本与历史末尾不符")
+            size = memory_view["estimated_tokens"]
+            if (memory_view["base_revision"] != revision or type(size) is not int
+                    or not 0 <= size <= config["memory_context_budget"]):
+                raise ValueError("记忆视图错版或超预算")
+            log("memory_view", {**memory_view, "budget": config["memory_context_budget"]})
 
-        memory_view = compress_memory(task, snapshot, config)
+            stage = "planner"
+            plan = run_planner(task, snapshot, memory_view, planner_tier, context, config, trace)
+            log("plan", plan)
 
-        # 记录记忆压缩情况
-        record_event("memory_view", memory_view)
+            stage = "executor"
+            proposal = run_executor(task, snapshot, memory_view, plan, executor_tier, context, config, trace)
+            log("proposal", proposal)
 
-        # ==================================================
-        # 3. 规划 Agent
-        # ==================================================
+            # 2. 原提案审核一次，仲裁后最多再审核一次
+            for _ in range(2):
+                stage = "reviewer"
+                review = run_reviewer(task, snapshot, memory_view, proposal, reviewer_tier, context, config, trace)
+                log("review", review)
 
-        plan = run_planner(task, snapshot, memory_view, planner_tier, context, config, trace)
+                stage = "validation"
+                report = validate_step(task, snapshot, plan, proposal, review)
+                log("validation", report)
 
-        record_event("plan", plan)
+                stage = "routing"
+                decision = decide_route(mode, report, session, attempt, arbitration_used, config)
+                log("route", {**decision, "arbitration_used": arbitration_used, "proposal_call_id": proposal["call_id"]})
+                action = decision["action"]
 
-        # ==================================================
-        # 4. 执行 Agent
-        # ==================================================
-
-        proposal = run_executor( task, snapshot, memory_view, plan, executor_tier, context, config, trace)
-
-        record_event("proposal", proposal)
-
-        # 注意：此时 proposal 只是候选提案
-        # 尚未修改任务状态，也未写入共享记忆
-
-        while True:            # ==================================================
-            # 5. 审核 Agent
-            # ==================================================
-
-            review = run_reviewer(task, snapshot, memory_view, proposal, reviewer_tier, context, config, trace)
-            record_event("review", review)
-
-            # ==================================================
-            # 6. 环境与共享记忆统一校验
-            # ==================================================
-
-            report = validate_step(task, snapshot, plan, proposal, review)
-            record_event("validation", report)
-
-            # ==================================================
-            # 7. 动态调度器：根据校验结果做出决策
-            # ==================================================
-
-            decision = decide_route(mode, report, session, attempt, arbitration_used, config)
-            record_event("route", decision)
-            action = decision["action"]
-
-            # ==================================================
-            # 8. 分支一：校验通过
-            # ==================================================
-
-            if action == "commit":
-                # 原子更新任务状态与共享记忆
-                session = commit_step(task, session, proposal, report, config)
-
-                record_event("commit", session["current"])
-
-                # 判断整个任务是否完成
-                if session["current"]["state"]["done"]:
+                # 3. 原子提交
+                if action == "commit":
+                    stage = "commit"
+                    new_session = commit_step(task, session, proposal, report, config)
+                    new_snapshot = new_session["current"]
+                    log("commit", {
+                        "previous_revision": revision,
+                        "new_revision": new_snapshot["revision"],
+                        "proposal_call_id": proposal["call_id"],
+                        "reason": decision["reason"]
+                    }, new_snapshot)
+                    done = new_snapshot["state"]["done"]
                     return {
-                        "session": session,
-                        "status": "completed",
-                        "reason": "任务达到结束条件"
+                        "session": new_session,
+                        "status": "completed" if done else "running",
+                        "reason": "任务达到结束条件" if done else "当前步骤校验通过"
                     }
 
-                # 当前轮执行成功，进入下一轮
-                return {
-                    "session": session,
-                    "status": "running",
-                    "reason": "当前步骤校验通过"
-                }
+                # 4. 大模型仲裁
+                if action == "arbitrate":
+                    if arbitration_used:
+                        raise ValueError("同一次尝试不得重复仲裁")
 
-            # ==================================================
-            # 9. 分支二：调用大模型仲裁
-            # ==================================================
-            elif action == "arbitrate":
-                # 防止基准模式越权调用大模型
-                # 防止同一次尝试重复调用仲裁模型
-                if mode != "Hybrid" or arbitration_used:
-                    raise ValueError("非法仲裁调度")
+                    arbitrator_tier = select_model(mode, "arbitrator", True)
+                    arbitration_used = True
+                    stage = "arbitrator"
+                    arbitration = run_arbitrator(task, snapshot, memory_view, proposal, report, arbitrator_tier, context, config, trace)
+                    log("arbitration", arbitration)
 
-                # 调度器选择大模型
-                arbitrator_tier = select_model(mode, "arbitrator", True)
-                arbitration_used = True
+                    if arbitration["decision"] == "reject":
+                        last_status = "attempt_limit"
+                        last_reason = "大模型拒绝当前提案: " + arbitration["explanation"]
+                        log("retry" if attempt < max_attempts else "stop", {"reason": last_reason})
+                        break
 
-                # 大模型根据冲突证据进行仲裁
-                arbitration = run_arbitrator(task, snapshot, memory_view, proposal, report, arbitrator_tier, context, config, trace)
-                record_event("arbitration", arbitration)
-
-                # 大模型拒绝当前提案
-                if arbitration["decision"] == "reject":
-                    last_reason = "大模型拒绝当前提案"
-                    # 退出内部循环，进入下一次尝试
-                    break
-
-                # 大模型接受或修正当前提案
-                elif arbitration["decision"] in ("accept", "revise"):
-                    proposal = arbitration["proposal"]
-                    if proposal is None:
+                    new_proposal = arbitration["proposal"]
+                    if new_proposal is None:
                         raise ValueError("仲裁未返回有效提案")
-                    record_event("arbitrated_proposal", proposal)
-                    # 返回审核环节，重新执行：
-                    # 审核 Agent -> 统一校验 -> 调度决策
+
+                    proposal = new_proposal
+                    log("arbitrated_proposal", proposal)
                     continue
 
-            # ==================================================
-            # 10. 分支三：发现历史记忆污染，执行回滚
-            # ==================================================
-            elif action == "rollback":
-                target_revision = decision["rollback_target"]
-                session = rollback(session, target_revision, decision["reason"])
-                record_event("rollback", session["current"])
+                # 5. 恢复可信历史状态
+                if action == "rollback":
+                    stage = "rollback"
+                    target_revision = decision["rollback_target"]
+                    if target_revision is None:
+                        raise ValueError("回滚缺少目标版本")
 
-                # 结束当前轮，下一轮基于恢复后的状态重新规划
-                return {
-                    "session": session,
-                    "status": "running",
-                    "reason": "已回滚至可信历史状态"
-                }
+                    return recover(target_revision, decision["reason"])
+                # 6. 重试或终止
+                if action == "retry":
+                    last_status = "attempt_limit"
+                    last_reason = decision["reason"]
+                    log("retry" if attempt < max_attempts else "stop", decision)
+                    break
 
-            # ==================================================
-            # 11. 分支四：当前提案失败，重新尝试
-            # ==================================================
+                if action == "stop":
+                    log("stop", decision)
+                    return {"session": session, "status": "validation_failed", "reason": decision["reason"]}
 
-            elif action == "retry":
-                last_reason = decision["reason"]
-                record_event("retry", decision)
-                # 丢弃当前未提交提案
-                # 退出内部循环，重新规划和执行
-                break
+                raise ValueError(f"未知调度决策: {action}")
 
-            # ==================================================
-            # 12. 分支五：无法继续执行
-            # ==================================================
+        except (NotImplementedError, ModelAccountingError):
+            raise
 
-            elif action == "stop":
-                record_event("stop", decision)
-                return {
-                    "session": session,
-                    "status": "validation_failed",
-                    "reason": decision["reason"]
-                }
+        except (ValueError, RuntimeError) as exc:
+            if stage == "logging":
+                raise
+
+            last_reason = f"{stage}: {exc}"
+            error = {"stage": stage, "error_type": type(exc).__name__, "reason": last_reason}
+            if trace["model_calls"]:
+                last = trace["model_calls"][-1]
+                if last["context"] == context and last["role"] == stage:
+                    error["call_id"] = last["call_id"]
+            log("error", error)
+
+            if stage in ("planner", "executor", "reviewer", "arbitrator"):
+                last_status = "model_error"
+            elif stage == "validation" and isinstance(exc, ValueError):
+                last_status = "validation_failed"
+            elif stage == "routing" or (stage == "commit" and isinstance(exc, ValueError)):
+                return {"session": session, "status": "validation_failed", "reason": last_reason}
             else:
-                raise ValueError("未知调度决策")
+                return {"session": session, "status": "environment_error", "reason": last_reason}
 
-    # ==================================================
-    # 13. 尝试次数耗尽
-    # ==================================================
+            log("retry" if attempt < max_attempts else "stop", {
+                "reason": last_reason, "status": last_status
+            })
+
     return {"session": session, "status": last_status, "reason": last_reason}

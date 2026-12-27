@@ -5,10 +5,68 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+import json
+from campus_a.common import FIELDS, check_ledger, initial, milestone, natural, same_field
 from contracts import (
-    Config, MemoryCheck, MemoryView, Proposal, PublicTask, Review,
-    Session, Snapshot, TaskState, TransitionPreview, ValidationReport,
+    Config, MemoryCheck, MemoryView, Proposal, PublicTask, Review, MemoryRecord,
+    Session, Snapshot, TaskState, TransitionPreview, ValidationReport, CheckResult,
 )
+
+def _consistent(snap):
+    try:
+        state = snap["state"]
+        world = state["world"]
+        check_ledger(world)
+        rows = snap["records"]
+        by_key = {r["key"]: r for r in rows}
+        if (not natural(snap["revision"]) or len(rows) != len(by_key)
+                or set(by_key) != {"rules", *FIELDS}
+                or by_key["rules"]["trust"] != "pinned"
+                or by_key["rules"]["revision"] != 0):
+            return False
+        if not natural(state["completed_steps"]) or len(state["checkpoint_ids"]) != state["completed_steps"]:
+            return False
+        if state["completed_steps"] == 0 and world != initial():
+            return False
+        if len({r["record_id"] for r in rows}) != len(rows):
+            return False
+        for key in FIELDS:
+            r = by_key[key]
+            if (r["trust"] != "verified" or not natural(r["revision"])
+                    or r["revision"] > snap["revision"] or not r["evidence_refs"]
+                    or not same_field(key, r["value"], world[key])):
+                return False
+            if state["completed_steps"] and (r["source_role"] not in ("executor", "arbitrator")
+                    or not r["source_call_id"] or r["evidence_refs"] != state["checkpoint_ids"][-1:]):
+                return False
+        return True
+    except (KeyError, TypeError, ValueError, IndexError):
+        return False
+
+
+def pollution(snap: Snapshot) -> CheckResult | None:
+    if _consistent(snap):
+        return None
+    rev = snap["revision"]
+    # 仅提出前一版本。调度器还需查历史并比对独立事件快照。
+    return {"passed": False, "violations": ["已提交记忆与业务快照不一致"],
+            "conflicts": ["historical_pollution"],
+            "evidence_refs": [f"snapshot:{rev}:ledger_mismatch"],
+            "rollback_target": rev - 1 if rev > 0 else None}
+
+
+def recovery_ok(session, target, refs):
+    current = session["current"]
+    issue = pollution(current)
+    history = session["history"]
+    if (issue is None or not natural(target) or target != issue["rollback_target"]
+            or refs != issue["evidence_refs"] or len(history) < 2
+            or history[-1]["revision"] != current["revision"]):
+        return False
+    old = history[-2]
+    return (old["revision"] == target and _consistent(old)
+            and old["state"]["completed_steps"] <= current["state"]["completed_steps"])
 
 
 def initialize_session(task: PublicTask, state: TaskState) -> Session:
@@ -97,6 +155,25 @@ def check_memory(task: PublicTask, snapshot: Snapshot, proposal: Proposal, previ
         scheduler.validate_step
     下游依赖:
         contracts.MemoryCheck、MemoryRecord、CheckResult；未来可信度/冲突检查算法
+    """
+    """
+    为了配合 `scheduler.py` 中的 `validate_step()` 和 `decide_route()`，
+    需要在 `check_memory()` 中统一历史记忆污染的返回格式，区分以下三种情况：
+    1. **本轮候选记忆污染**：如果只是 `proposal.memory_updates` 存在错误，
+    而当前已提交的 `snapshot` 没有受到污染，则设置 `check["passed"] = False`，
+    在 `violations` 和 `conflicts` 中记录具体错误原因，`rollback_target` 保持为 `None`。
+    调度器会进行仲裁、重试或终止，不需要回滚。
+
+    2. **历史记忆污染且可以安全恢复**：如果发现当前已提交的 `snapshot` 存在可证实的污染，
+    则必须在 `check["conflicts"]` 中添加一个独立的固定字符串 `"historical_pollution"`，设置 `passed = False`，在 `violations` 中记录具体污染原因，在 `evidence_refs` 中提供可核验的证据 ID，并将 `rollback_target` 设置为有充分依据证明安全的历史版本号。
+
+    3. **历史记忆污染但无法安全恢复**：同样添加 `"historical_pollution"` 标识并设置 
+    `passed = False`，但将 `rollback_target` 设置为 `None`，调度器会直接终止任务，避免污染进一步传播。
+
+    注意，`"historical_pollution"` 必须是 `conflicts` 列表中的独立元素，不能与其他错误
+    描述拼接，因为调度器使用精确成员匹配。
+
+    以上约定不需要修改 `contracts.py` 或现有函数签名。
     """
     raise NotImplementedError("待实现：check_memory")
 

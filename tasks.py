@@ -1,13 +1,16 @@
 """数据集适配与任务环境接口。
 职责：读取配置和真实用例、隔离评测答案、初始化与预演任务动作。
-依赖：contracts.py、pathlib；不依赖模型、Agent、调度或记忆。
+依赖：contracts.py、guards.py、campus_a 与标准库。
 位置：实验入口及每轮候选动作的确定性硬校验。"""
 
 from __future__ import annotations
 
 from pathlib import Path
-from contracts import Config, Dataset, PublicTask, TaskState, Proposal, TransitionPreview
-
+from typing import cast, get_args
+import json
+from campus_a.common import STEPS
+from contracts import Config, Dataset, PublicTask, TaskState, Proposal, TransitionPreview, Mode
+from guards import validate_spec
 
 def load_config(path: Path) -> Config:
     """读取并校验统一实验配置。
@@ -16,25 +19,56 @@ def load_config(path: Path) -> Config:
         path (Path): 配置文件路径；必须存在且可读，路径解析相对配置文件所在目录。
     返回值:
         Config: 验证后的配置；路径可转为绝对路径，密钥仅保留环境变量名。
-    逻辑步骤:
-        1. 解析 JSON 配置并匹配契约。
-        2. 校验 modes 非空无重复、模型标识、阈值、预算、步骤和重试上限；两个模型规格可区分。
-        3. 检查价格非负或 None、币种统一、路径可解析；不读取或记录真实密钥。
-    前置条件:
-        配置来源明确。模型参数须在实际运行前补齐；max_steps 至少覆盖任务预期步骤。
-    后置条件:
-        配置合法且没有任何业务执行。
-    异常与处理:
-        OSError、JSONDecodeError、ValueError 分别报告文件访问、格式及约束错误，由 main 停止启动；不静默使用默认值。
-    状态副作用:
-        只读文件；不修改任务状态或记忆。
-    上游调用:
-        main.main
-    下游依赖:
-        标准库 JSON/Path（后续实现）；contracts.Config
     """
-    raise NotImplementedError("待实现：load_config")
+    # 1. 读取配置文件
+    path = path.expanduser().resolve()
+    with path.open("r", encoding="utf-8") as f:
+        config = json.load(f)
 
+    if not isinstance(config, dict):
+        raise ValueError("配置文件必须为 JSON 对象")
+
+    missing = Config.__required_keys__ - config.keys()
+    if missing:
+        raise ValueError(f"缺少配置字段：{missing}")
+
+    modes = config["modes"]
+    if (not isinstance(modes, list) or not modes
+            or any(m not in get_args(Mode) for m in modes)
+            or len(set(modes)) != len(modes)):
+        raise ValueError("modes 必须是非空且不重复的合法模式列表")
+
+    limits = {
+        "seed": 0,
+        "max_steps": STEPS,
+        "max_attempts_per_step": 1,
+        "memory_context_budget": 1
+    }
+
+    for key, minimum in limits.items():
+        if type(config[key]) is not int or config[key] < minimum:
+            raise ValueError(f"{key} 必须为大于等于 {minimum} 的整数")
+
+    threshold = config["uncertainty_threshold"]
+    if type(threshold) not in (int, float) or not 0 <= threshold <= 1:
+        raise ValueError("uncertainty_threshold 必须位于 [0, 1]")
+
+    # 4. 校验大小模型配置
+    for key in ("small_model", "large_model"):
+        validate_spec(config[key])
+        
+    if config["small_model"]["model_id"] == config["large_model"]["model_id"]:
+        raise ValueError("大小模型的 model_id 必须不同")
+
+    if not isinstance(config["currency"], str) or not config["currency"].strip():
+        raise ValueError("currency 不能为空")
+
+    for key in ("dataset_path", "output_dir"):
+        if not isinstance(config[key], str) or not config[key].strip():
+            raise ValueError(f"{key} 必须为非空路径")
+        config[key] = str((path.parent / Path(config[key]).expanduser()).resolve())
+
+    return cast(Config, config)
 
 def load_dataset(path: Path) -> Dataset:
     """接入真实数据集并映射为统一结构。

@@ -5,13 +5,45 @@
 
 from __future__ import annotations
 
+import json
+import re
+from copy import deepcopy
+from contracts import TraceEvent
 from pathlib import Path
 from contracts import (
     CaseMetrics, Config, Dataset, ExperimentMetrics, JSONObject, Mode, ModelCall,
     RunResult, Snapshot, TestCase, TraceLog,
 )
+from math import isfinite
+from guards import validate_call
+
+_FORBIDDEN_KEYS = {
+    "oracle", "gold", "gold_json", "success_checks", "memory_checks",
+    "api_key", "apikey", "authorization", "password", "secret",
+    "access_token", "api_secret", "refresh_token", "token", "headers", "endpoint"
+}
+
+_SECRET_PATTERN = re.compile(r"(?i)\b(?:Bearer\s+[\w.~+/-]+=*|sk-[\w-]{8,})")
 
 
+def _check_sensitive(data) -> None:
+    """递归检查日志中的敏感字段和常见密钥格式。"""
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if not isinstance(key, str):
+                raise ValueError("JSON 对象的键必须为字符串")
+            if key.lower().replace("-", "_") in _FORBIDDEN_KEYS:
+                raise ValueError(f"日志包含禁止记录的字段: {key}")
+            _check_sensitive(value)
+    elif isinstance(data, list):
+        for item in data:
+            _check_sensitive(item)
+    elif isinstance(data, str):
+        if _SECRET_PATTERN.search(data):
+            raise ValueError("日志包含疑似密钥或认证信息")
+    elif data is not None and not isinstance(data, (bool, int, float)):
+        raise ValueError("日志包含非 JSON 类型")
+    
 def new_trace(run_id: str, case_id: str, mode: Mode) -> TraceLog:
     """初始化单个用例在单种模式下的追踪对象。
 
@@ -37,7 +69,17 @@ def new_trace(run_id: str, case_id: str, mode: Mode) -> TraceLog:
     下游依赖:
         contracts.TraceLog
     """
-    raise NotImplementedError("待实现：new_trace")
+    if any(not isinstance(x, str) or not x.strip() for x in (run_id, case_id)):
+        raise ValueError("run_id 和 case_id 不能为空")
+    if mode not in ("All-Small", "All-Large", "Hybrid"):
+        raise ValueError(f"非法实验模式: {mode}")
+    return {
+        "run_id": run_id,
+        "case_id": case_id,
+        "mode": mode,
+        "events": [],
+        "model_calls": []
+    }
 
 
 def record_event(trace: TraceLog, event: str, step: int, attempt: int, revision: int, details: JSONObject, snapshot: Snapshot | None = None) -> None:
@@ -70,7 +112,73 @@ def record_event(trace: TraceLog, event: str, step: int, attempt: int, revision:
     下游依赖:
         contracts.TraceEvent、Snapshot
     """
-    raise NotImplementedError("待实现：record_event")
+    if (not isinstance(event, str) or not event.strip() or not isinstance(details, dict)
+            or any(type(v) is not int for v in (step, attempt, revision))
+            or step < 0 or attempt < 0 or revision < -1):
+        raise ValueError("非法事件参数")
+    if event == "init" and (step, attempt) != (0, 0):
+        raise ValueError("初始化必须为第 0 步")
+    if (step == 0 or attempt == 0 or revision == -1) and event not in ("init", "error", "finish"):
+        raise ValueError("普通事件必须有有效步号、尝试号及版本")
+
+    events = trace["events"]
+    state_event = event in ("init", "commit", "rollback")
+
+    # 核对事件归属
+    for key in ("run_id", "case_id", "mode"):
+        if key in details and details[key] != trace[key]:
+            raise ValueError(f"事件归属不一致: {key}")
+
+    # 核对快照及版本
+    if state_event and snapshot is None:
+        raise ValueError(f"{event} 事件必须提供完整快照")
+    if snapshot is not None:
+        if not {"revision", "state", "records"} <= snapshot.keys():
+            raise ValueError("快照结构不完整")
+        if snapshot["revision"] != revision or revision < 0:
+            raise ValueError("事件与快照版本不一致")
+
+    if event == "init" and revision != 0:
+        raise ValueError("初始快照版本必须为 0")
+
+    if not state_event and details.get("base_revision", revision) != revision:
+        raise ValueError("事件内部版本错误")
+    if events:
+        last = events[-1]
+        if (last["event"] == "finish" or step < last["step"]
+                or (step == last["step"] and event != "finish" and attempt < last["attempt"])):
+            raise ValueError("事件顺序错误")
+        previous_revision = last["revision"]
+        if event in ("commit", "rollback") and (
+                details.get("previous_revision") != previous_revision
+                or details.get("new_revision") != revision):
+            raise ValueError("状态变更的前后版本不一致")
+        if revision < previous_revision:
+            raise ValueError("事件版本不得倒退")
+        if state_event and revision <= previous_revision:
+            raise ValueError("状态变更事件必须使用新版本")
+        if not state_event and revision != previous_revision:
+            raise ValueError("普通事件不得改变快照版本")
+
+    # 创建独立的事件记录
+    entry: TraceEvent = {
+        "sequence": events[-1]["sequence"] + 1 if events else 1,
+        "event": event,
+        "step": step,
+        "attempt": attempt,
+        "revision": revision,
+        "details": deepcopy(details),
+        "snapshot": deepcopy(snapshot)
+    }
+
+    # 序列化与敏感信息检查全部通过后才追加
+    try:
+        json.dumps(entry, ensure_ascii=False, allow_nan=False)
+        _check_sensitive(entry)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"非法日志事件: {exc}") from exc
+
+    events.append(entry)
 
 
 def record_model_call(trace: TraceLog, call: ModelCall) -> None:
@@ -98,7 +206,44 @@ def record_model_call(trace: TraceLog, call: ModelCall) -> None:
     下游依赖:
         contracts.ModelCall、TraceLog
     """
-    raise NotImplementedError("待实现：record_model_call")
+    context = call["context"]
+    usage = call["usage"]
+    calls = trace["model_calls"]
+
+    validate_call(trace, context, call["role"], call["purpose"], call["tier"])
+    if not isinstance(call["model_id"], str) or not call["model_id"].strip():
+        raise ValueError("模型标识无效")
+
+    # 2. 检查调用标识、模型档位及调用状态
+    if not isinstance(call["call_id"], str) or not call["call_id"].strip():
+        raise ValueError("call_id 不能为空")
+    if any(item["call_id"] == call["call_id"] for item in calls):
+        raise ValueError(f"重复的模型调用 ID: {call['call_id']}")
+    if call["tier"] not in ("small", "large"):
+        raise ValueError("非法模型档位")
+    if call["status"] not in ("ok", "error"):
+        raise ValueError("非法模型调用状态")
+
+    # 3. 检查 Token 和费用，允许未知值为 None
+    for key in ("input_tokens", "output_tokens"):
+        value = usage[key]
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"非法 Token 用量: {key}")
+
+    cost = usage["cost"]
+    if cost is not None and (type(cost) not in (int, float) or not isfinite(cost) or cost < 0):
+        raise ValueError("非法模型调用费用")
+
+    # 4. 检查币种及一致性
+    if not isinstance(usage["currency"], str) or not usage["currency"].strip():
+        raise ValueError("费用币种不能为空")
+    if calls and usage["currency"] != calls[0]["usage"]["currency"]:
+        raise ValueError("模型调用费用币种不一致")
+
+    # 5. 检查敏感信息并追加独立记录
+    _check_sensitive(call)
+    json.dumps(call, ensure_ascii=False, allow_nan=False)
+    calls.append(deepcopy(call))
 
 
 def evaluate_case(case: TestCase, result: RunResult) -> CaseMetrics:

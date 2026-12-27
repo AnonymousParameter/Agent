@@ -5,10 +5,16 @@
 
 from __future__ import annotations
 
-from contracts import CallContext, Config, ModelRequest, ModelResponse, Tier, ModelSpec, TraceLog, Usage
+from contracts import CallContext, Config, ModelRequest, ModelResponse, Tier, ModelSpec, TraceLog, Usage, ModelCall
 from evaluation import record_model_call
+from guards import validate_spec, validate_call
+import requests
+from math import isfinite
+from uuid import uuid4
 
-
+class ModelAccountingError(RuntimeError):
+    """账单写入失败时中止实验，禁止自动重试。"""
+    
 def resolve_model(tier: Tier, config: Config) -> ModelSpec:
     """由抽象模型档位取得具体模型配置。
 
@@ -20,20 +26,16 @@ def resolve_model(tier: Tier, config: Config) -> ModelSpec:
     逻辑步骤:
         1. 匹配模型档位。
         2. 核验标识与供应商配置是否完整；不实际连接或读取密钥。
-    前置条件:
-        config 已验证；档位合法。
-    后置条件:
-        返回规格不更改 config；不自动切换档位。
-    异常与处理:
-        ValueError: 档位或规格无效；调用方停止该次调用，不能静默换模型。
-    状态副作用:
-        无状态修改。
-    上游调用:
-        models.invoke_model
-    下游依赖:
-        contracts.ModelSpec
     """
-    raise NotImplementedError("待实现：resolve_model")
+    if tier == "small":
+        model = config["small_model"]
+    elif tier == "large":
+        model = config["large_model"]
+    else:
+        raise ValueError(f"无效的模型档位：{tier}")
+
+    validate_spec(model)
+    return model.copy()
 
 
 def normalize_usage(raw_usage: dict[str, int | float | None], spec: ModelSpec, currency: str) -> Usage:
@@ -45,24 +47,30 @@ def normalize_usage(raw_usage: dict[str, int | float | None], spec: ModelSpec, c
         currency (str): 配置统一币种。
     返回值:
         Usage: 输入 Token、输出 Token、折算费用、币种；未知值为 None。
-    逻辑步骤:
-        1. 映射供应商计费字段，核查非负整数。
-        2. 后续按实际计费口径计算输入和输出成本；默认公式为 (input_tokens*input_price + output_tokens*output_price)/1_000_000。
-        3. 缺失任一必要用量或价格时费用为 None；不推定免费、不填虚构值。
-    前置条件:
-        供应商字段含义已定义；价格与币种已确认一致。
-    后置条件:
-        可辨别真正的 0 与未知；不创建模型调用记录。
-    异常与处理:
-        ValueError: 非法用量或价格；网关应记录原始调用且对应统计字段记为未知、附异常信息。
-    状态副作用:
-        无状态修改。
-    上游调用:
-        models.invoke_model
-    下游依赖:
-        contracts.Usage；未来供应商用量适配器
     """
-    raise NotImplementedError("待实现：normalize_usage")
+    def count(value: object) -> int | None:
+        return value if type(value) is int and value >= 0 else None
+
+    input_tokens = count(raw_usage.get("input_tokens"))
+    output_tokens = count(raw_usage.get("output_tokens"))
+    input_price = spec["input_price_per_million"]
+    output_price = spec["output_price_per_million"]
+    cost = None
+    if (input_tokens is not None and output_tokens is not None
+            and input_price is not None and output_price is not None):
+        try:
+            value = (input_tokens * input_price + output_tokens * output_price) / 1_000_000
+            if isfinite(value) and value >= 0:
+                cost = value
+        except OverflowError:
+            cost = None
+    
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost": cost,
+        "currency": currency
+    }
 
 
 def invoke_model(request: ModelRequest, context: CallContext, config: Config, trace: TraceLog) -> ModelResponse:
@@ -75,22 +83,100 @@ def invoke_model(request: ModelRequest, context: CallContext, config: Config, tr
         trace (TraceLog): 当前用例追加式日志，与 context 一致。
     返回值:
         ModelResponse: 唯一 call_id、原始 content 字符串；成功返回前实际调用已登记。
-    逻辑步骤:
-        1. 校验模式/档位与 context；调用 resolve_model，构造真实供应商请求（本阶段不实现）；供应商支持时传递 config.seed，不承诺跨运行完全确定。
-        2. 未来执行一次物理请求并通过 normalize_usage 转换用量，创建 ModelCall。
-        3. 成功或失败均通过 record_model_call 追加一次；记录实际档位、错误和可获得用量。
-        4. 成功返回响应；失败登记后抛 RuntimeError。禁止隐藏重试、自动升级、漏记仲裁请求。
-    前置条件:
-        所有模型访问仅走本网关；trace 归属正确。All-Small 拒绝 large，All-Large 拒绝 small；Hybrid 档位服从 scheduler。
-    后置条件:
-        每个实际发出的请求对应一条唯一 call_id；未发请求的本地配置错误只记录事件，不虚增模型调用数。
-    异常与处理:
-        本地 ValueError 在发请求前抛出；网络、超时、供应商失败等转 RuntimeError，先尽力保留调用记录和未知用量；由调度器决定有限重试。
-    状态副作用:
-        只追加 trace.model_calls，不改变环境、共享记忆或 config；禁止输出密钥。
     上游调用:
         agents.run_planner、run_executor、run_reviewer、run_arbitrator
     下游依赖:
         resolve_model、normalize_usage、evaluation.record_model_call；未来模型 SDK/HTTP 接口
     """
-    raise NotImplementedError("待实现：invoke_model")
+
+    tier = request["tier"]
+    validate_call(trace, context, request["role"], request["purpose"], tier)
+    spec = resolve_model(tier, config)
+    url = str(spec["endpoint"]).rstrip("/") + "/api/chat"
+    seed = (config["seed"] + (context["step"] - 1) * config["max_attempts_per_step"]
+            + context["attempt"] - 1) % (2 ** 31)
+
+    # 3. 构造 Ollama 请求
+    payload = request["payload"]
+
+    body = {
+        "model": spec["model_id"],
+        "messages": payload["messages"],
+        "stream": False,
+        "think": False,
+        "format": payload.get("format", "json"),
+        "options": {
+            "seed": seed,
+            "temperature": 0.7,
+            "num_ctx": 8192
+        }
+    }
+
+    # 4. 初始化本次模型调用记录
+    call_id = uuid4().hex
+
+    call: ModelCall = {
+        "call_id": call_id,
+        "context": context.copy(),
+        "role": request["role"],
+        "purpose": request["purpose"],
+        "tier": tier,
+        "model_id": spec["model_id"],
+        "seed": seed,
+        "status": "error",
+        "usage": {
+            "input_tokens": None,
+            "output_tokens": None,
+            "cost": None,
+            "currency": config["currency"]
+        },
+        "error": "模型调用未完成"
+    }
+
+    # 5. 构造并发送一次物理请求
+    with requests.Session() as client:
+        # 请求准备失败属于本地配置错误，不计入模型调用
+        try:
+            prepared = client.prepare_request(requests.Request("POST", url, json=body))
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            raise ValueError("模型请求配置不合法") from exc
+
+        try:
+            response = client.send(prepared, timeout=(10, 300), allow_redirects=False)
+            try:
+                data = response.json()
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                raw = {"input_tokens": data.get("prompt_eval_count"),
+                       "output_tokens": data.get("eval_count")}
+                call["usage"] = normalize_usage(raw, spec, config["currency"])
+                missing = [k for k in ("input_tokens", "output_tokens")
+                           if call["usage"][k] is None]
+                if missing:
+                    call["usage_warning"] = "缺失或非法用量 " + ", ".join(missing)
+            if response.status_code != 200:
+                call["error"] = f"Ollama HTTP {response.status_code}"
+            elif not isinstance(data, dict):
+                call["error"] = "模型服务未返回 JSON 对象"
+            else:
+                content = data["message"]["content"]
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("模型返回内容为空或格式错误")
+                call["status"] = "ok"
+                call["error"] = None
+        except requests.RequestException as exc:
+            call["error"] = f"模型请求异常：{type(exc).__name__}"
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            call["error"] = f"模型响应解析失败：{type(exc).__name__}"
+        finally:
+            try:
+                record_model_call(trace, call)
+            except Exception as exc:
+                raise ModelAccountingError(f"模型调用 {call_id} 未能记账") from exc
+
+    # 8. 返回响应或报告调用失败
+    if call["status"] != "ok":
+        raise RuntimeError(call["error"])
+
+    return {"call_id": call_id, "content": content}
