@@ -125,9 +125,10 @@ def evaluate_case(case: TestCase, result: RunResult) -> CaseMetrics:
     上游调用:
         main.main（运行用例后）
     下游依赖:
-        contracts.CaseMetrics；真实任务的确定性规则解释器（后续）
+        contracts.CaseMetrics；campus_a.scoring
     """
-    raise NotImplementedError("待实现：evaluate_case")
+    from campus_a.scoring import evaluate_case as implementation
+    return implementation(case, result)
 
 
 def aggregate_metrics(mode: Mode, results: list[RunResult], cases: list[CaseMetrics], config: Config) -> ExperimentMetrics:
@@ -157,9 +158,10 @@ def aggregate_metrics(mode: Mode, results: list[RunResult], cases: list[CaseMetr
     上游调用:
         main.main
     下游依赖:
-        contracts.ExperimentMetrics、CaseMetrics；标准库数值工具（未来）
+        contracts.ExperimentMetrics、CaseMetrics；campus_a.scoring
     """
-    raise NotImplementedError("待实现：aggregate_metrics")
+    from campus_a.scoring import aggregate_metrics as implementation
+    return implementation(mode, results, cases, config)
 
 
 def save_mode_results(output_dir: Path, experiment_id: str, mode: Mode, dataset: Dataset, config: Config, results: list[RunResult], cases: list[CaseMetrics], metrics: ExperimentMetrics) -> None:
@@ -191,9 +193,10 @@ def save_mode_results(output_dir: Path, experiment_id: str, mode: Mode, dataset:
     上游调用:
         main.main
     下游依赖:
-        contracts.*；未来标准库 JSON/Path
+        contracts.*；campus_a.reports
     """
-    raise NotImplementedError("待实现：save_mode_results")
+    from campus_a.reports import save_mode_results as implementation
+    return implementation(output_dir, experiment_id, mode, dataset, config, results, cases, metrics)
 
 
 def save_comparison(output_dir: Path, experiment_id: str, metrics: list[ExperimentMetrics]) -> None:
@@ -208,7 +211,7 @@ def save_comparison(output_dir: Path, experiment_id: str, metrics: list[Experime
     逻辑步骤:
         1. 校验模式无重复、币种一致、用例及固定记忆分母相同。
         2. 导出 output_dir/experiment_id/comparison.json，保留 None 与原始计数。
-        3. 只为未来绘图提供数据，不生成假曲线或目前不可获得的结果。
+        3. 生成汇总 CSV、独立 SVG 和离线 HTML，缺失值不作零值绘图。
     前置条件:
         各选定模式已成功评测并保存。
     后置条件:
@@ -222,4 +225,5 @@ def save_comparison(output_dir: Path, experiment_id: str, metrics: list[Experime
     下游依赖:
         contracts.ExperimentMetrics；未来 JSON/Path
     """
-    raise NotImplementedError("待实现：save_comparison")
+    from campus_a.reports import save_comparison as implementation
+    return implementation(output_dir, experiment_id, metrics)
