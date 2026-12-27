@@ -60,7 +60,8 @@ def load_dataset(path: Path) -> Dataset:
     下游依赖:
         contracts.Dataset；实际文件解析器（待定）
     """
-    raise NotImplementedError("待实现：load_dataset")
+    from campus_a.dataset import load_dataset as implementation
+    return implementation(path)
 
 
 def validate_dataset(dataset: Dataset, config: Config) -> None:
@@ -72,7 +73,7 @@ def validate_dataset(dataset: Dataset, config: Config) -> None:
     返回值:
         None: 校验成功；失败抛出异常而非返回部分合法数据。
     逻辑步骤:
-        1. 校验课程实验 10～15 个不同 case_id，各任务 required_steps >= 12。
+        1. 校验 CampusBench100 全部 100 个不同 case_id，每例恰好 18 步。
         2. 检查公开任务与 oracle 隔离；检查 max_steps >= required_steps。
         3. 确认 success_checks 和 memory_checks 非空、有稳定检查 ID、可确定性验证、记忆检查具有明确里程碑；检查分母固定。
     前置条件:
@@ -86,9 +87,10 @@ def validate_dataset(dataset: Dataset, config: Config) -> None:
     上游调用:
         main.main
     下游依赖:
-        contracts.Dataset、contracts.Config；真实规则解析器（后续）
+        contracts.Dataset、contracts.Config；campus_a.dataset
     """
-    raise NotImplementedError("待实现：validate_dataset")
+    from campus_a.dataset import validate_dataset as implementation
+    return implementation(dataset, config)
 
 
 def initialize_state(task: PublicTask) -> TaskState:
@@ -113,9 +115,10 @@ def initialize_state(task: PublicTask) -> TaskState:
     上游调用:
         main.run_case
     下游依赖:
-        contracts.PublicTask、contracts.TaskState；真实任务规则（后续）
+        contracts.PublicTask、contracts.TaskState；campus_a.environment
     """
-    raise NotImplementedError("待实现：initialize_state")
+    from campus_a.environment import initialize_state as implementation
+    return implementation(task)
 
 
 def preview_transition(task: PublicTask, state: TaskState, proposal: Proposal) -> TransitionPreview:
@@ -142,6 +145,7 @@ def preview_transition(task: PublicTask, state: TaskState, proposal: Proposal) -
     上游调用:
         scheduler.validate_step
     下游依赖:
-        contracts.TransitionPreview；真实任务规则（后续）
+        contracts.TransitionPreview；campus_a.environment
     """
-    raise NotImplementedError("待实现：preview_transition")
+    from campus_a.environment import preview_transition as implementation
+    return implementation(task, state, proposal)
