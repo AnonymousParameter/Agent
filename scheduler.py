@@ -5,16 +5,38 @@
 
 from __future__ import annotations
 
+from agents import run_arbitrator, run_executor, run_planner, run_reviewer
 from contracts import (
-    CallContext, Config, Mode, Plan, Proposal, PublicTask, Review, Role, RouteDecision,
-    Session, Snapshot, StepOutcome, Tier, TraceLog, ValidationReport, JSONObject, RunStatus
+    CallContext,
+    Config,
+    Mode,
+    Plan,
+    Proposal,
+    PublicTask,
+    Review,
+    Role,
+    RouteDecision,
+    RunStatus,
+    Session,
+    Snapshot,
+    StepOutcome,
+    Tier,
+    TraceLog,
+    ValidationReport,
 )
-from agents import run_planner, run_executor, run_reviewer, run_arbitrator
-from tasks import preview_transition
-from memory import (compress_memory, check_memory, commit_step, rollback, pollution, recovery_ok)
 from evaluation import record_event
-from models import ModelAccountingError
 from guards import json_object
+from memory import (
+    check_memory,
+    commit_step,
+    compress_memory,
+    pollution,
+    recovery_ok,
+    rollback,
+)
+from models import ModelAccountingError, ModelServiceError
+from tasks import preview_transition
+
 
 def select_model(mode: Mode, role: Role, arbitration: bool) -> Tier:
     """统一三种模式的角色模型选择。
@@ -442,7 +464,7 @@ def run_step(task: PublicTask, session: Session, mode: Mode, config: Config, ste
 
                 raise ValueError(f"未知调度决策: {action}")
 
-        except (NotImplementedError, ModelAccountingError):
+        except (NotImplementedError, ModelAccountingError, ModelServiceError):
             raise
 
         except (ValueError, RuntimeError) as exc:

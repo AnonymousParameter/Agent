@@ -5,18 +5,32 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 import json
+from copy import deepcopy
 from pathlib import Path
 from uuid import uuid4
-from contracts import Config, CaseMetrics, ExperimentMetrics, Mode, PublicTask, RunResult, RunStatus
-from tasks import load_config, load_dataset, validate_dataset, initialize_state
-from memory import initialize_session
-from scheduler import run_step
-from evaluation import (
-    new_trace, record_event, evaluate_case, aggregate_metrics,
-    save_mode_results, save_comparison,
+
+from contracts import (
+    CaseMetrics,
+    Config,
+    ExperimentMetrics,
+    Mode,
+    PublicTask,
+    RunResult,
+    RunStatus,
 )
+from evaluation import (
+    aggregate_metrics,
+    evaluate_case,
+    new_trace,
+    record_event,
+    save_comparison,
+    save_mode_results,
+)
+from memory import initialize_session
+from models import check_credentials, invoke_model
+from scheduler import run_step
+from tasks import initialize_state, load_config, load_dataset, validate_dataset
 
 
 def run_case(task: PublicTask, mode: Mode, config: Config, run_id: str) -> RunResult:
@@ -77,6 +91,44 @@ def run_case(task: PublicTask, mode: Mode, config: Config, run_id: str) -> RunRe
     return {"session": session, "status": status, "reason": reason, "trace": trace}
 
 
+def smoke_test(config: Config) -> None:
+    """每个用到的模型仅发一个固定 JSON 探针，不加载测试集，不调用调度重试。"""
+    check_credentials(config)
+    for tier, mode in (("small", "All-Small"), ("large", "All-Large")):
+        if mode not in config["modes"] and "Hybrid" not in config["modes"]:
+            continue
+        trace = new_trace(uuid4().hex, "probe", mode)
+        context = {"run_id": trace["run_id"], "case_id": "probe", "mode": mode,
+                   "step": 1, "attempt": 1, "base_revision": 0}
+        payload = {"messages": [{"role": "user", "content": '只返回这个 JSON 对象 {"ok": true}'}],
+                   "format": "json"}
+        request = {"role": "planner", "purpose": "plan", "tier": tier, "payload": payload}
+        response = invoke_model(request, context, config, trace)
+        result = json.loads(response["content"])
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise ValueError(f"{tier} 模型未按要求返回 JSON")
+        call = trace["model_calls"][0]
+        print(tier, call["model_id"], "JSON 检查通过", json.dumps(call["usage"]))
+
+
+def trial(config: Config) -> None:
+    """只处理首例首条公开事件，每模式一次尝试，禁止把试跑计入正式评测。"""
+    check_credentials(config)
+    dataset = load_dataset(Path(config["dataset_path"]))
+    task = dataset["cases"][0]["task"]
+    limited = {**config, "max_steps": 1, "max_attempts_per_step": 1}
+    failed = []
+    for mode in config["modes"]:
+        run = run_case(deepcopy(task), mode, limited, uuid4().hex)
+        calls = run["trace"]["model_calls"]
+        committed = any(e["event"] == "commit" for e in run["trace"]["events"])
+        if not committed:
+            failed.append(mode)
+        print(mode, "第 1 步已提交" if committed else run["reason"], "请求数", len(calls))
+    if failed:
+        raise RuntimeError("首步未提交的模式 " + ", ".join(failed))
+
+
 def main(config_path: Path) -> None:
     """统一运行不同模式、评测并导出结果。
 
@@ -102,7 +154,11 @@ def main(config_path: Path) -> None:
     下游依赖:
         tasks.load_config/load_dataset/validate_dataset、run_case、evaluation.evaluate_case/aggregate_metrics/save_mode_results/save_comparison
     """
-    config = load_config(config_path)
+    _run_experiment(load_config(config_path))
+
+
+def _run_experiment(config: Config) -> None:
+    check_credentials(config)
     dataset = load_dataset(Path(config["dataset_path"]))
     validate_dataset(dataset, config)
 
@@ -137,4 +193,21 @@ if __name__ == "__main__":
 
     parser = ArgumentParser(description="校园预约多智能体对比实验")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("config.example.json"))
-    main(parser.parse_args().config)
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--smoke-test", action="store_true", help="每个模型发一次固定 JSON 请求，不读取数据集")
+    actions.add_argument("--trial", action="store_true", help="试跑首例第一步，每种模式一次尝试，最多 11 次请求")
+    actions.add_argument("--full", action="store_true", help="执行整个数据集，远程 API 可能产生费用")
+    args = parser.parse_args()
+    try:
+        config = load_config(args.config)
+        if args.smoke_test:
+            smoke_test(config)
+        elif args.trial:
+            trial(config)
+        elif not args.full and any(config[t + "_model"]["provider"] == "openai_compatible"
+                                   for t in ("small", "large")):
+            parser.error("请选择 --smoke-test 检查 API、--trial 试跑首步或 --full 启动完整实验")
+        else:
+            _run_experiment(config)
+    except (RuntimeError, ValueError, OSError) as exc:
+        parser.exit(1, f"运行中止，{exc}\n")

@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+config.local.json
+config.api.local.json
+outputs/
