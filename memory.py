@@ -1,47 +1,117 @@
-"""共享记忆与事务接口。
-职责：可信度分级、冲突检测、上下文压缩、原子提交和历史回滚。
-依赖：contracts.py；不依赖模型、Agent 或调度器。
-位置：Agent 读取上下文之前，以及候选动作校验、提交、恢复阶段。"""
+"""CampusBench100 共享记忆。只使用公开任务、已确认快照和 A 的预演结果。"""
 
 from __future__ import annotations
 
-from copy import deepcopy
 import json
-from campus_a.common import FIELDS, check_ledger, initial, milestone, natural, same_field
-from contracts import (
-    Config, MemoryCheck, MemoryView, Proposal, PublicTask, Review, MemoryRecord,
-    Session, Snapshot, TaskState, TransitionPreview, ValidationReport, CheckResult,
+from copy import deepcopy
+
+from campus_a.common import (
+    FIELDS,
+    IDS,
+    STEPS,
+    TEAMS,
+    check_ledger,
+    initial,
+    milestone,
+    natural,
+    require,
+    same_field,
+    same_orders,
 )
+from contracts import (
+    CheckResult,
+    Config,
+    MemoryCheck,
+    MemoryRecord,
+    MemoryView,
+    Proposal,
+    PublicTask,
+    Review,
+    Session,
+    Snapshot,
+    TaskState,
+    TransitionPreview,
+    ValidationReport,
+)
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _record(cid, revision, key, value, ref, role="task", call_id=None) -> MemoryRecord:
+    return {
+        "record_id": f"{cid}:{revision}:{key}", "key": key, "value": deepcopy(value),
+        "trust": "pinned" if key == "rules" else "verified", "revision": revision,
+        "source_role": role, "source_call_id": call_id, "evidence_refs": [ref],
+    }
+
+
+def _rules(task):
+    cid = task["case_id"]
+    value = {k: task[k] for k in ("case_id", "instruction", "constraints", "required_steps")}
+    return _record(cid, 0, "rules", value, milestone(cid, 0))
+
+
+def _validate_snapshot(snap, task=None):
+    """按用例和业务步号重建证据链。回滚后的快照版本可以晚于记录版本。"""
+    rev, state, records = snap["revision"], snap["state"], snap["records"]
+    step, world = state["completed_steps"], state["world"]
+    require(set(state) == {"world", "completed_steps", "done", "checkpoint_ids"}
+            and set(world) == (set(FIELDS) | ({"last_response"} if step else set())),
+            "状态缺字段或包含未授权字段")
+    require(natural(rev) and natural(step) and step <= min(rev, STEPS)
+            and state["done"] is (step == STEPS), "快照版本或步号错误")
+    require(isinstance(records, list) and len(records) == len(FIELDS) + 1, "记录数量错误")
+    rows = {r["key"]: r for r in records}
+    require(set(rows) == {"rules", *FIELDS}, "重复或缺失的记忆键")
+    rules = rows["rules"]
+    public = rules["value"]
+    cid = public["case_id"]
+    require(cid in IDS and _text(public["instruction"]) and isinstance(public["constraints"], list)
+            and natural(public["required_steps"]) and public["required_steps"] == STEPS
+            and natural(rules["revision"])
+            and rules == _rules(task if task is not None else public), "固定规则或用例不一致")
+    require(state["checkpoint_ids"] == [milestone(cid, i) for i in range(1, step + 1)],
+            "里程碑与用例、步号不符")
+    check_ledger(world)
+    if step == 0:
+        require(world == initial(), "初始台账错误")
+    else:
+        answer = world["last_response"]
+        require(set(answer) == {"decision", "result"}
+                and answer["decision"] in ("accept", "reject", "ignore", "report")
+                and (answer["decision"] not in ("reject", "ignore") or answer["result"] == {}),
+                "业务响应格式不合法")
+        # 退订、设备停机等操作可以返回刚被关闭的订单，按操作前允许的资格检查格式。
+        check_ledger({**initial(), "qualified": sorted(TEAMS), "active": answer["result"]})
+    origin = rows["active"]
+    written, role, call_id = origin["revision"], origin["source_role"], origin["source_call_id"]
+    if step:
+        require(natural(written) and step <= written <= rev and _text(call_id)
+                and role in ("executor", "arbitrator"), "缺少可信的写入来源")
+    else:
+        require(written == 0 and role == "task" and call_id is None, "初始记录来源错误")
+    for key in FIELDS:
+        row = rows[key]
+        expected = _record(cid, written, key, row["value"], milestone(cid, step), role, call_id)
+        require(natural(row["revision"]) and row == expected
+                and same_field(key, row["value"], world[key]), f"{key} 的来源或内容不一致")
+    return rows
+
+
+def _validated_rows(snap, task=None):
+    try:
+        return _validate_snapshot(snap, task)
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError("快照结构损坏") from exc
+
 
 def _consistent(snap):
     try:
-        state = snap["state"]
-        world = state["world"]
-        check_ledger(world)
-        rows = snap["records"]
-        by_key = {r["key"]: r for r in rows}
-        if (not natural(snap["revision"]) or len(rows) != len(by_key)
-                or set(by_key) != {"rules", *FIELDS}
-                or by_key["rules"]["trust"] != "pinned"
-                or by_key["rules"]["revision"] != 0):
-            return False
-        if not natural(state["completed_steps"]) or len(state["checkpoint_ids"]) != state["completed_steps"]:
-            return False
-        if state["completed_steps"] == 0 and world != initial():
-            return False
-        if len({r["record_id"] for r in rows}) != len(rows):
-            return False
-        for key in FIELDS:
-            r = by_key[key]
-            if (r["trust"] != "verified" or not natural(r["revision"])
-                    or r["revision"] > snap["revision"] or not r["evidence_refs"]
-                    or not same_field(key, r["value"], world[key])):
-                return False
-            if state["completed_steps"] and (r["source_role"] not in ("executor", "arbitrator")
-                    or not r["source_call_id"] or r["evidence_refs"] != state["checkpoint_ids"][-1:]):
-                return False
+        _validated_rows(snap)
         return True
-    except (KeyError, TypeError, ValueError, IndexError):
+    except ValueError:
         return False
 
 
@@ -49,24 +119,36 @@ def pollution(snap: Snapshot) -> CheckResult | None:
     if _consistent(snap):
         return None
     rev = snap["revision"]
-    # 仅提出前一版本。调度器还需查历史并比对独立事件快照。
+    require(natural(rev), "版本损坏，无法定位污染")
     return {"passed": False, "violations": ["已提交记忆与业务快照不一致"],
             "conflicts": ["historical_pollution"],
             "evidence_refs": [f"snapshot:{rev}:ledger_mismatch"],
-            "rollback_target": rev - 1 if rev > 0 else None}
+            "rollback_target": rev - 1 if rev else None}
 
 
 def recovery_ok(session, target, refs):
-    current = session["current"]
+    """仅允许回到经核验的直接前一版。调度器另以独立事件日志核对该快照。"""
+    current, history = session["current"], session["history"]
     issue = pollution(current)
-    history = session["history"]
     if (issue is None or not natural(target) or target != issue["rollback_target"]
             or refs != issue["evidence_refs"] or len(history) < 2
             or history[-1]["revision"] != current["revision"]):
         return False
     old = history[-2]
-    return (old["revision"] == target and _consistent(old)
-            and old["state"]["completed_steps"] <= current["state"]["completed_steps"])
+    try:
+        pinned = [r for r in current["records"] if r["key"] == "rules"]
+        return (old["revision"] == target and _consistent(old)
+                and pinned == [r for r in old["records"] if r["key"] == "rules"]
+                and old["state"]["completed_steps"] <= current["state"]["completed_steps"])
+    except (KeyError, TypeError):
+        return False
+
+
+def _append(history, revision, state, records):
+    # current、历史、调用方的候选值均相互隔离。失败时不触碰旧会话。
+    snap = {"revision": revision, "state": deepcopy(state), "records": deepcopy(records)}
+    _validated_rows(snap)
+    return {"current": snap, "history": deepcopy([*history, snap])}
 
 
 def initialize_session(task: PublicTask, state: TaskState) -> Session:
@@ -76,7 +158,7 @@ def initialize_session(task: PublicTask, state: TaskState) -> Session:
         task (PublicTask): 公开初始约束与可信初始证据。
         state (TaskState): 本用例初始环境状态。
     返回值:
-        Session: revision=0 的 current 和仅含初始快照的 history；原始约束可生成 pinned 记录。
+        Session: revision=0 的 current 和仅含初始快照的 history；初始规则固定为 pinned，四项台账为 verified。
     逻辑步骤:
         1. 从公开任务提取不可覆盖的约束及已确认初始事实。
         2. 建立带来源与证据引用的 pinned/verified 记录。
@@ -94,7 +176,18 @@ def initialize_session(task: PublicTask, state: TaskState) -> Session:
     下游依赖:
         contracts.Session、Snapshot、MemoryRecord
     """
-    raise NotImplementedError("待实现：initialize_session")
+    cid = task["case_id"]
+    require(state["world"] == task["initial_state"] == initial(), "初始台账与任务不符")
+    facts = [_record(cid, 0, key, state["world"][key], milestone(cid, 0)) for key in FIELDS]
+    return _append([], 0, state, [_rules(task), *facts])
+
+
+def _estimate(view):
+    """估算 Agent 实际可见的 JSON。按非 ASCII 字符各一、ASCII 每三字符一个估算。"""
+    visible = {k: v for k, v in view.items() if k not in ("summary_source_ids", "omitted_record_ids")}
+    data = json.dumps(visible, ensure_ascii=False, allow_nan=False)
+    ascii_count = sum(ch.isascii() for ch in data)
+    return len(data) - ascii_count + (ascii_count + 2) // 3
 
 
 def compress_memory(task: PublicTask, snapshot: Snapshot, config: Config) -> MemoryView:
@@ -108,10 +201,10 @@ def compress_memory(task: PublicTask, snapshot: Snapshot, config: Config) -> Mem
         MemoryView: 同版本 pinned_records、relevant_records、summary、摘要来源 ID、遗漏 ID、估计 token 数。
     逻辑步骤:
         1. 保护全部 pinned 约束、有效关键事实和来源索引；只读取已提交记录。
-        2. 预留确定性的筛选/压缩、摘要与 token 估算接口；不得暗中调用模型。
+        2. 预算紧张时依次合并已关闭订单、资格、设备、预约的元数据，摘要完整保留各字段值。
         3. 检查估计预算及摘要可追溯性；如果不可删关键内容超预算则明确失败。
     前置条件:
-        快照完整，预算有效；压缩算法及 token 估算器待实现。
+        快照完整，预算有效。只估算模型可见的记忆 JSON，实际用量由网关记录。
     后置条件:
         不删除原记录，不让摘要成为新的权威事实；遗漏原文可追溯；视图 base_revision 与快照一致。
     异常与处理:
@@ -121,12 +214,87 @@ def compress_memory(task: PublicTask, snapshot: Snapshot, config: Config) -> Mem
     上游调用:
         scheduler.run_step
     下游依赖:
-        contracts.MemoryView；未来确定性检索、压缩与 token 估算器
+        contracts.MemoryView、_estimate
     """
-    raise NotImplementedError("待实现：compress_memory")
+    budget = config["memory_context_budget"]
+    require(natural(budget) and budget > 0, "记忆预算须为正整数")
+    rows = _validated_rows(snapshot, task)
+    priority = FIELDS
+    for keep in range(len(priority), -1, -1):
+        compact = priority[keep:]
+        summary = {k: rows[k]["value"] for k in compact}
+        ids = [rows[k]["record_id"] for k in compact]
+        view: MemoryView = {
+            "base_revision": snapshot["revision"], "pinned_records": [rows["rules"]],
+            "relevant_records": [rows[k] for k in priority[:keep]],
+            "summary": json.dumps(summary, ensure_ascii=False, separators=(",", ":")) if ids else "",
+            "summary_source_ids": ids, "omitted_record_ids": ids.copy(), "estimated_tokens": 0,
+        }
+        # 估算字段自身也会占用上下文，更新至位数稳定。
+        while (size := _estimate(view)) != view["estimated_tokens"]:
+            view["estimated_tokens"] = size
+        if size <= budget:
+            return deepcopy(view)
+    raise ValueError("记忆预算不足以保留固定规则和四项业务事实")
 
 
-def check_memory(task: PublicTask, snapshot: Snapshot, proposal: Proposal, preview: TransitionPreview, review: Review) -> MemoryCheck:
+def _passed(check):
+    return (check["passed"] is True and check["violations"] == [] and check["conflicts"] == []
+            and check["rollback_target"] is None)
+
+
+def _candidate_issues(snapshot, proposal, preview, review, ref):
+    """审核、动作与记忆必须指向同一次预演。仅返回冲突类别，不向仲裁泄漏预演答案。"""
+    rev = snapshot["revision"]
+    if any(not natural(x["base_revision"]) or x["base_revision"] != rev
+           for x in (proposal, preview, review)):
+        return ["提案、预演或审核版本过期"]
+    if (proposal["source_role"] not in ("executor", "arbitrator") or not _text(proposal["call_id"])
+            or not _text(review["call_id"]) or review["call_id"] == proposal["call_id"]
+            or review["proposal_call_id"] != proposal["call_id"]):
+        return ["提案与独立审核的调用标识不匹配"]
+    if any(x["evidence_refs"] != [ref] for x in (proposal, preview["check"], review)):
+        return ["提案、环境与审核必须引用当前事件"]
+    candidate = preview["candidate_state"]
+    if not _passed(preview["check"]) or candidate is None:
+        return ["环境预演未通过"]
+    if review["passed"] is not True or review["issues"] != []:
+        return ["独立审核未通过"]
+    state, world = snapshot["state"], candidate["world"]
+    step = state["completed_steps"] + 1
+    if (state["done"] or not natural(candidate["completed_steps"]) or candidate["completed_steps"] != step
+            or candidate["done"] is not (step == STEPS)
+            or candidate["checkpoint_ids"] != [*state["checkpoint_ids"], ref]):
+        return ["预演未按当前里程碑推进一步"]
+    check_ledger(world)
+    action, answer = proposal["action"], world["last_response"]
+    if (action["decision"] != answer["decision"]
+            or not same_orders(action["result"], answer["result"])):
+        return ["业务动作与预演响应不符"]
+    previous = state["world"]
+    if (action["decision"] in ("reject", "ignore", "report")
+            and any(not same_field(k, world[k], previous[k]) for k in FIELDS)):
+        return ["拒绝、忽略或查询不能改写台账"]
+    if not set(previous["closed"]).issubset(world["closed"]):
+        return ["已关闭的单号不能重新启用"]
+    updates = proposal["memory_updates"]
+    if (not isinstance(updates, list) or len(updates) != len(FIELDS)
+            or any(not isinstance(u, dict) or set(u) != {"key", "value", "evidence_refs"}
+                   for u in updates)
+            or {u["key"] for u in updates} != set(FIELDS)):
+        return ["候选须且仅须包含四个不同的业务键，禁止改写固定规则或指定信任等级"]
+    issues = []
+    for update in updates:
+        key = update["key"]
+        if update["evidence_refs"] != [ref]:
+            issues.append(f"{key} 证据与当前事件不符")
+        if not same_field(key, update["value"], world[key]):
+            issues.append(f"{key} 与预演状态不符")
+    return issues
+
+
+def check_memory(task: PublicTask, snapshot: Snapshot, proposal: Proposal,
+                 preview: TransitionPreview, review: Review) -> MemoryCheck:
     """检查候选记忆可信度、证据及与已确认事实的冲突。
 
     参数:
@@ -154,31 +322,37 @@ def check_memory(task: PublicTask, snapshot: Snapshot, proposal: Proposal, previ
     上游调用:
         scheduler.validate_step
     下游依赖:
-        contracts.MemoryCheck、MemoryRecord、CheckResult；未来可信度/冲突检查算法
+        contracts.MemoryCheck、MemoryRecord、CheckResult、campus_a.common
     """
-    """
-    为了配合 `scheduler.py` 中的 `validate_step()` 和 `decide_route()`，
-    需要在 `check_memory()` 中统一历史记忆污染的返回格式，区分以下三种情况：
-    1. **本轮候选记忆污染**：如果只是 `proposal.memory_updates` 存在错误，
-    而当前已提交的 `snapshot` 没有受到污染，则设置 `check["passed"] = False`，
-    在 `violations` 和 `conflicts` 中记录具体错误原因，`rollback_target` 保持为 `None`。
-    调度器会进行仲裁、重试或终止，不需要回滚。
+    rev = snapshot["revision"]
+    issue = pollution(snapshot)
+    if issue is not None:
+        return {"base_revision": rev, "check": issue, "prepared_records": []}
+    if _rules(task) not in snapshot["records"]:
+        return {"base_revision": rev, "prepared_records": [],
+                "check": {"passed": False, "violations": ["已提交规则与公开任务不一致"],
+                          "conflicts": ["historical_pollution"], "rollback_target": None,
+                          "evidence_refs": [f"snapshot:{rev}:rules_mismatch"]}}
+    cid = task["case_id"]
+    ref = milestone(cid, snapshot["state"]["completed_steps"] + 1)
+    try:
+        issues = _candidate_issues(snapshot, proposal, preview, review, ref)
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError("候选或校验材料结构损坏") from exc
+    prepared = []
+    if not issues:
+        # 以预演的标准顺序存储已经逐项比对通过的值，拒绝、忽略、查询也更新证据。
+        world = preview["candidate_state"]["world"]
+        prepared = [_record(cid, rev + 1, k, world[k], ref, proposal["source_role"],
+                            proposal["call_id"]) for k in FIELDS]
+    return {"base_revision": rev, "prepared_records": prepared,
+            "check": {"passed": not issues, "violations": issues,
+                      "conflicts": ["candidate_conflict"] if issues else [],
+                      "evidence_refs": [ref], "rollback_target": None}}
 
-    2. **历史记忆污染且可以安全恢复**：如果发现当前已提交的 `snapshot` 存在可证实的污染，
-    则必须在 `check["conflicts"]` 中添加一个独立的固定字符串 `"historical_pollution"`，设置 `passed = False`，在 `violations` 中记录具体污染原因，在 `evidence_refs` 中提供可核验的证据 ID，并将 `rollback_target` 设置为有充分依据证明安全的历史版本号。
 
-    3. **历史记忆污染但无法安全恢复**：同样添加 `"historical_pollution"` 标识并设置 
-    `passed = False`，但将 `rollback_target` 设置为 `None`，调度器会直接终止任务，避免污染进一步传播。
-
-    注意，`"historical_pollution"` 必须是 `conflicts` 列表中的独立元素，不能与其他错误
-    描述拼接，因为调度器使用精确成员匹配。
-
-    以上约定不需要修改 `contracts.py` 或现有函数签名。
-    """
-    raise NotImplementedError("待实现：check_memory")
-
-
-def commit_step(task: PublicTask, session: Session, proposal: Proposal, report: ValidationReport, config: Config) -> Session:
+def commit_step(task: PublicTask, session: Session, proposal: Proposal,
+                report: ValidationReport, config: Config) -> Session:
     """将已授权动作状态与记忆增量以原子方式共同提交。
 
     参数:
@@ -206,7 +380,27 @@ def commit_step(task: PublicTask, session: Session, proposal: Proposal, report: 
     下游依赖:
         contracts.Session、ValidationReport；未来事务/版本核对
     """
-    raise NotImplementedError("待实现：commit_step")
+    snap, history = session["current"], session["history"]
+    rev = snap["revision"]
+    require(history and snap == history[-1], "当前快照与历史末尾不一致")
+    try:
+        transition, memory, review = report["transition"], report["memory"], report["review"]
+        require(natural(report["base_revision"]) and report["base_revision"] == rev
+                and report["proposal_call_id"] == proposal["call_id"]
+                and report["passed"] is True and report["conflicts"] == []
+                and report["rollback_target"] is None, "调度报告未授权当前提案")
+        risk, limit = report["uncertainty"], config["uncertainty_threshold"]
+        require(type(limit) in (int, float) and type(risk) in (int, float) and 0 <= risk <= limit <= 1
+                and all(type(x) in (int, float) and 0 <= x <= risk
+                        for x in (proposal["uncertainty"], review["uncertainty"])),
+                "不确定性缺失、超限或被低估")
+        fresh = check_memory(task, snap, proposal, transition, review)
+        require(_passed(fresh["check"]) and memory == fresh and natural(memory["base_revision"]),
+                "记忆未通过复核或待写入记录被修改")
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError("提交材料结构损坏") from exc
+    return _append(history, rev + 1, transition["candidate_state"],
+                   [_rules(task), *fresh["prepared_records"]])
 
 
 def rollback(session: Session, target_revision: int, reason: str) -> Session:
@@ -219,7 +413,7 @@ def rollback(session: Session, target_revision: int, reason: str) -> Session:
     返回值:
         Session: 从目标恢复内容但使用新单调递增 revision 的 current；保留所有原历史及本次恢复。
     逻辑步骤:
-        1. 核对目标版本和原因，定位最近已证实安全的历史快照。
+        1. 核对污染证据、原因、固定规则，只允许恢复经调度器和日志核实的直接前一版。
         2. 深拷贝目标的状态与记忆，重新建立原子快照，不能只回滚一方。
         3. 追加新 revision；由 scheduler 添记录原版本、目标、新版本、原因与被撤销的步骤。
     前置条件:
@@ -233,6 +427,13 @@ def rollback(session: Session, target_revision: int, reason: str) -> Session:
     上游调用:
         scheduler.run_step
     下游依赖:
-        contracts.Session、Snapshot；未来版本定位
+        contracts.Session、Snapshot、recovery_ok
     """
-    raise NotImplementedError("待实现：rollback")
+    issue = pollution(session["current"])
+    require(issue is not None and _text(reason)
+            and all(ref in reason for ref in issue["evidence_refs"])
+            and recovery_ok(session, target_revision, issue["evidence_refs"]),
+            "缺少可信的污染证据或安全恢复点")
+    target = session["history"][-2]
+    return _append(session["history"], session["current"]["revision"] + 1,
+                   target["state"], target["records"])

@@ -293,7 +293,7 @@ def run_step(task: PublicTask, session: Session, mode: Mode, config: Config, ste
         if event == "retry":
             hints = {"planner": "逐项核对规划格式和当前事件引用",
                      "executor": "核对业务决定、订单字段和四项完整记忆",
-                     "reviewer": "核对审核布尔值、问题列表和当前事件证据",
+                     "reviewer": "复核本步的业务决定、四项记忆和事件证据",
                      "arbitrator": "重新依据原始事件独立判断，不沿用被拒候选"}
             obj["hint"] = hints.get(previous_stage, "重新核对来源、时段冲突、记忆及证据")
         record_event(trace, event, step, attempt,
