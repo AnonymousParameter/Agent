@@ -1,5 +1,5 @@
 {
-    "dataset_path": "../data",
+    "dataset_path": "data/dataset.json",
     "output_dir": "outputs",
     "modes": ["All-Small", "All-Large", "Hybrid"],
     "seed": 42,
