@@ -32,6 +32,26 @@ unset DASHSCOPE_API_KEY
 
 若使用其他供应商，把示例复制为 `config.api.local.json`，在两档中分别填写可信的 HTTPS 基础地址、模型 ID 和密钥环境变量名。程序自动拼接 `/chat/completions`。不要在配置里写密钥。供应商需支持非流式 Chat Completions、Bearer 认证、JSON 对象输出、temperature 和 max_tokens。不支持百炼扩展参数的服务请删除 `enable_thinking` 字段。兼容接口不传 Ollama 的 seed，日志只给实际传入的请求记录种子。
 
+## 用 GPT 兼容网关复测
+
+先复制 `config.api.example.json` 为 `config.api.local.json`。两个档位都保留 `provider` 为 `openai_compatible`，将 `endpoint` 改成自己的服务基础地址，并按服务商实际返回的模型列表分别填写 `model_id`。两档共用密钥时可以都设置 `api_key_env` 为 `CAMPUS_GPT_API_KEY`。删除两处百炼专用的 `enable_thinking`。本地配置副本已加入 Git 忽略列表。
+
+```zsh
+read -rs 'CAMPUS_GPT_API_KEY?请输入网关 API Key '
+echo
+export CAMPUS_GPT_API_KEY
+python -B main.py --config config.api.local.json --smoke-test
+```
+
+确认两个模型均能返回 JSON 并检查网关报告的用量，再决定是否发送首步公开材料。试跑结束后清除当前终端中的密钥。
+
+```zsh
+python -B main.py --config config.api.local.json --trial
+unset CAMPUS_GPT_API_KEY
+```
+
+兼容性检查可以把两个不同模型临时分配给两档路由。如果没有可核实的参数规模，报告应注明这一限制。Hybrid 首步直接提交时只调用常规角色，不能据此证明线上大模型仲裁已验证。
+
 ## 单步试跑与完整实验
 
 连通性检查通过后，可以在密钥仍有效时运行 `python -B main.py --config config.api.example.json --trial`。这会发送第 01 例第 1 步的公开材料，每种模式只跑一次尝试，三种模式合计最多 11 次模型请求。若审核或校验失败，程序会报告未提交的模式并以非零状态退出。该命令不写正式成绩。
