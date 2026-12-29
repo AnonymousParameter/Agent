@@ -8,33 +8,7 @@ from .common import (
     same_field, same_orders,
 )
 from .dataset import checks
-
-
-def _snapshots(result):
-    """历史是计分依据。若同时记录了对应的事件快照，校验其与历史一致。"""
-    session = result["session"]
-    if session is None:
-        return []
-    history = session.get("history")
-    require(isinstance(history, list) and history and session.get("current") == history[-1],
-            "历史为空或当前快照与历史末尾不一致")
-    by_revision = {}
-    last = -1
-    for snap in history:
-        rev = snap.get("revision")
-        require(natural(rev) and rev > last and (last >= 0 or rev == 0), "版本号必须从 0 递增")
-        last = rev
-        by_revision[rev] = snap
-        state = snap.get("state")
-        require(isinstance(state, dict) and natural(state.get("completed_steps"))
-                and state["completed_steps"] <= STEPS
-                and (rev != 0 or state["completed_steps"] == 0), "快照步号非法")
-    for event in result["trace"]["events"]:
-        if event["event"] in ("init", "commit", "rollback"):
-            rev = event.get("revision")
-            require(natural(rev) and rev in by_revision
-                    and event.get("snapshot") == by_revision[rev], "日志与历史快照不一致")
-    return history
+from .integrity import snapshots
 
 
 def _records(snap):
@@ -55,13 +29,20 @@ def _records(snap):
 
 
 def inspect_case(case, result):
+    try:
+        return _inspect_case(case, result)
+    except (KeyError, TypeError, IndexError, AttributeError) as exc:
+        raise ValueError("用例、轨迹或快照字段缺失或类型错误") from exc
+
+
+def _inspect_case(case, result):
     """返回标准 CaseMetrics 和不含答案的逐步诊断，供导出及回归测试共用。"""
     cid = case["task"]["case_id"]
     trace = result["trace"]
     require(trace["case_id"] == cid and trace["mode"] in MODES, "用例 ID 或模式不匹配")
     require(result["status"] in STATUSES, "结束状态无效")
     business, memory = checks(case)
-    history = _snapshots(result)
+    history = snapshots(result)
     # 同一里程碑可有多次提交。只要任一次有错就保留错误，避免回滚消掉历史污染。
     versions = [[] for _ in range(STEPS)]
     for snap in history:
@@ -78,9 +59,9 @@ def inspect_case(case, result):
         mid = milestone(cid, i)
         issues, fields, revisions = set(), set(), []
         path = [milestone(cid, j) for j in range(1, i + 1)]
+        # 缺步独立统计，不归咎于任一具体字段。
         if not rows:
             issues.add("缺步")
-            fields.update(FIELDS)
         for snap in rows:
             state = snap["state"]
             world = state["world"]
@@ -109,7 +90,7 @@ def inspect_case(case, result):
             reasons.append(f"{mid} 业务异常 {','.join(sorted(issues))}")
         if fields:
             reasons.append(f"{mid} 记忆异常 {','.join(sorted(fields))}")
-        details.append({"step": i, "task_ok": not issues, "memory_ok": not fields,
+        details.append({"step": i, "task_ok": not issues, "memory_ok": bool(rows) and not fields,
                         "missing": not rows, "wrong_fields": sorted(fields),
                         "business_errors": sorted(issues), "bad_revisions": revisions})
     return ({"case_id": cid, "success": completed and all(x["task_ok"] for x in details),
@@ -173,6 +154,13 @@ def _usage(mode, results, config):
 
 
 def aggregate_metrics(mode, results, cases, config):
+    try:
+        return _aggregate_metrics(mode, results, cases, config)
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        raise ValueError("汇总输入、调用记录或用量字段错误") from exc
+
+
+def _aggregate_metrics(mode, results, cases, config):
     require(mode in MODES and isinstance(config.get("currency"), str)
             and config["currency"].strip(), "未知模式或币种")
     ids = [c["case_id"] for c in cases]
