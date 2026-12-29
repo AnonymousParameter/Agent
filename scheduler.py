@@ -5,16 +5,38 @@
 
 from __future__ import annotations
 
+from agents import run_arbitrator, run_executor, run_planner, run_reviewer
 from contracts import (
-    CallContext, Config, Mode, Plan, Proposal, PublicTask, Review, Role, RouteDecision,
-    Session, Snapshot, StepOutcome, Tier, TraceLog, ValidationReport, JSONObject, RunStatus
+    CallContext,
+    Config,
+    Mode,
+    Plan,
+    Proposal,
+    PublicTask,
+    Review,
+    Role,
+    RouteDecision,
+    RunStatus,
+    Session,
+    Snapshot,
+    StepOutcome,
+    Tier,
+    TraceLog,
+    ValidationReport,
 )
-from agents import run_planner, run_executor, run_reviewer, run_arbitrator
-from tasks import preview_transition
-from memory import (compress_memory, check_memory, commit_step, rollback, pollution, recovery_ok)
 from evaluation import record_event
-from models import ModelAccountingError
 from guards import json_object
+from memory import (
+    check_memory,
+    commit_step,
+    compress_memory,
+    pollution,
+    recovery_ok,
+    rollback,
+)
+from models import ModelAccountingError, ModelServiceError
+from tasks import preview_transition
+
 
 def select_model(mode: Mode, role: Role, arbitration: bool) -> Tier:
     """统一三种模式的角色模型选择。
@@ -293,7 +315,7 @@ def run_step(task: PublicTask, session: Session, mode: Mode, config: Config, ste
         if event == "retry":
             hints = {"planner": "逐项核对规划格式和当前事件引用",
                      "executor": "核对业务决定、订单字段和四项完整记忆",
-                     "reviewer": "核对审核布尔值、问题列表和当前事件证据",
+                     "reviewer": "复核本步的业务决定、四项记忆和事件证据",
                      "arbitrator": "重新依据原始事件独立判断，不沿用被拒候选"}
             obj["hint"] = hints.get(previous_stage, "重新核对来源、时段冲突、记忆及证据")
         record_event(trace, event, step, attempt,
@@ -442,7 +464,7 @@ def run_step(task: PublicTask, session: Session, mode: Mode, config: Config, ste
 
                 raise ValueError(f"未知调度决策: {action}")
 
-        except (NotImplementedError, ModelAccountingError):
+        except (NotImplementedError, ModelAccountingError, ModelServiceError):
             raise
 
         except (ValueError, RuntimeError) as exc:

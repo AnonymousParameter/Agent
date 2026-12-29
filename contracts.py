@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from typing import Literal, TypedDict, TypeAlias, Union
+from typing import Literal, TypeAlias, TypedDict, Union
 
 JSONValue: TypeAlias = Union[None, bool, int, float, str, list["JSONValue"], dict[str, "JSONValue"]]
 JSONObject: TypeAlias = dict[str, JSONValue]
@@ -19,7 +19,12 @@ RunStatus: TypeAlias = Literal["running", "completed", "step_limit", "attempt_li
 Route: TypeAlias = Literal["commit", "retry", "arbitrate", "rollback", "stop"]
 
 
-class ModelSpec(TypedDict):
+class ModelOptions(TypedDict, total=False):
+    """仅在兼容接口明确支持该扩展字段时设置。"""
+    enable_thinking: bool
+
+
+class ModelSpec(ModelOptions):
     """模型配置：密钥只保存环境变量名；未知价格用 None，不得视为免费。"""
     provider: str
     model_id: str

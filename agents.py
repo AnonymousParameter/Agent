@@ -1,6 +1,6 @@
 """三类协作 Agent 与可选大模型仲裁。
 职责：规划、执行提案、独立审核、仲裁建议；仅生成候选，不持有可写记忆。
-依赖：contracts.py、models.py。
+依赖：contracts.py、models.py、campus_a、guards.py。
 位置：调度器选择角色/模型后，经统一网关生成结构化结果。"""
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Literal
 from copy import deepcopy
 
 from campus_a import current_event
+from campus_a.common import TEAMS, check_ledger, initial, same_field, same_orders
 from models import invoke_model
 from guards import json_object
 
@@ -305,9 +306,9 @@ def run_reviewer(task: PublicTask, snapshot: Snapshot, memory: MemoryView, propo
     返回值:
         Review: passed、issues、evidence_refs、uncertainty、call_id、proposal_call_id 及版本。
     逻辑步骤:
-        1. 基于公开规则、原始证据和已确认状态先独立判断；隐藏执行者自信度、推荐结论、来源档位等可能诱导附和的字段。
-        2. 将候选动作/记忆与独立检查结果对照；提示模型允许明确反驳。
-        3. 调用 invoke_model 并解析可追溯的审核意见；审核结论仅为信号，不替代硬校验。
+        1. 向审核模型仅展示公开规则、已确认台账和当前事件。隐藏候选、规划、来源、置信度及重试意见。
+        2. 单次调用审核模型独立推导本步动作、返回订单和四项记忆。
+        3. 本地逐项比对，生成分歧列表。仲裁后的提案也遵循同一协议，仍须通过硬校验。
     前置条件:
         proposal 属于当前版本；审核不接触 oracle，且不读取模型对候选的自我评分来代替证据。
     后置条件:
@@ -319,30 +320,49 @@ def run_reviewer(task: PublicTask, snapshot: Snapshot, memory: MemoryView, propo
     上游调用:
         scheduler.run_step（首次以及仲裁后的复核）
     下游依赖:
-        models.invoke_model、contracts.Review；未来独立审核提示协议
+        models.invoke_model、contracts.Review、campus_a.common
     """
     payload, ref = _public_context(task, snapshot, memory, context, config, trace, proposal)
-    payload["candidate"] = json_object({
-        "action": proposal["action"],
-        "memory_updates": proposal["memory_updates"],
-        "evidence_refs": proposal["evidence_refs"],
-    })
+    payload.pop("retry_hint", None)
+    # 公开规则和已确认台账已在 rules/state 中，去掉重复内容和历史调用来源。
+    payload.pop("memory_view")
+    payload["state"]["world"].pop("last_response", None)
     instruction = _COMMON + """
-你负责独立审核。先按已核实的来源、规则和台账推导本步动作及四项记忆，
-再对照候选。发现错误请明确反驳。只返回以下结构的 JSON 对象。
-{"passed":true,"issues":[],"uncertainty":0.1,"evidence_refs":["当前事件ID"]}
-passed 为布尔值。通过时 issues 必须为空，未通过时必须逐条列出错误。
-uncertainty 在 0 到 1 之间，未知为 null，evidence_refs 只引用 event_ref。
-"""
+你是独立复核员。仅依据 event.source、当前消息、公开规则和已确认台账，独立计算本步应有的结果。
+先核实来源权限。交接便签不能修改预约。检查原订单归属、资格、设备状态、时间重叠和数量上限。
+检查管理操作引发的连带关单，改签失败须保留原订单。区分本次返回的订单和全部有效订单。
+拒绝、忽略或查询后仍须给出完整的四项记忆。证据不足时如实报告不确定性。
+""" + _PROPOSAL_FORMAT
     call_id, data = _call_json("reviewer", "review", tier, context, config, trace,
                                instruction, payload)
     risk, refs = _signals(data, ref)
-    passed = data.get("passed")
-    issues = _strings(data.get("issues"), "issues")
-    if type(passed) is not bool or passed == bool(issues):
-        raise ValueError("审核结论与问题列表矛盾")
+    expected = data.get("memory")
+    if (data.get("decision") not in ("accept", "reject", "ignore", "report")
+            or not isinstance(data.get("result"), dict)
+            or not isinstance(expected, dict) or set(expected) != set(_MEMORY_KEYS)):
+        raise ValueError("独立审核缺少完整的业务决定、订单或记忆")
+    try:
+        check_ledger(expected)
+        check_ledger({**initial(), "qualified": sorted(TEAMS), "active": data["result"]})
+    except TypeError as exc:
+        raise ValueError("独立审核订单字段类型错误") from exc
+    issues = []
+    action = proposal["action"]
+    if action["decision"] != data["decision"]:
+        issues.append("处理决定与独立审核不符")
+    if not same_orders(action["result"], data["result"]):
+        issues.append("返回订单与独立审核不符")
+    updates = proposal["memory_updates"]
+    values = {u["key"]: u["value"] for u in updates}
+    if len(updates) != len(_MEMORY_KEYS) or set(values) != set(_MEMORY_KEYS):
+        issues.append("记忆键重复、缺失或多余")
+    for key in _MEMORY_KEYS:
+        if not same_field(key, values.get(key), expected[key]):
+            issues.append(f"{key} 与独立审核不符")
+    if proposal["evidence_refs"] != refs or any(u["evidence_refs"] != refs for u in updates):
+        issues.append("候选未引用当前事件")
     return {"base_revision": snapshot["revision"], "call_id": call_id,
-            "proposal_call_id": proposal["call_id"], "passed": passed,
+            "proposal_call_id": proposal["call_id"], "passed": not issues,
             "issues": issues, "uncertainty": risk, "evidence_refs": refs}
 
 

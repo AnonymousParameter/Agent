@@ -49,7 +49,7 @@ def _config(config):
     for key in ("small_model", "large_model"):
         spec = config.get(key, {})
         safe[key] = {k: spec[k] for k in ("model_id", "provider", "input_price_per_million",
-                     "output_price_per_million") if k in spec}
+                     "output_price_per_million", "enable_thinking") if k in spec}
     return _clean(safe)
 
 
